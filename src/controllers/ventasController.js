@@ -128,4 +128,78 @@ const getReporte = async (req, res) => {
   }
 }
 
-module.exports = { crearVenta, getVentas, getVenta, getReporte }
+const getDashboard = async (req, res) => {
+  try {
+    const hoy = new Date().toISOString().split('T')[0]
+
+    // Ventas de hoy
+    const ventasHoy = await pool.query(
+      `SELECT COUNT(*) as transacciones, 
+       COALESCE(SUM(total), 0) as total,
+       COALESCE(SUM(neto), 0) as neto,
+       COALESCE(SUM(iva), 0) as iva
+       FROM ventas WHERE DATE(created_at) = $1`, [hoy]
+    )
+
+    // Ventas últimos 7 días
+    const ventas7dias = await pool.query(
+      `SELECT DATE(created_at) as fecha,
+       COUNT(*) as transacciones,
+       COALESCE(SUM(total), 0) as total
+       FROM ventas
+       WHERE created_at >= NOW() - INTERVAL '7 days'
+       GROUP BY DATE(created_at)
+       ORDER BY fecha ASC`
+    )
+
+    // Ventas del mes actual
+    const ventasMes = await pool.query(
+      `SELECT COALESCE(SUM(total), 0) as total,
+       COUNT(*) as transacciones
+       FROM ventas
+       WHERE DATE_TRUNC('month', created_at) = DATE_TRUNC('month', NOW())`
+    )
+
+    // Top 5 productos del mes
+    const topProductos = await pool.query(
+      `SELECT vi.nombre, SUM(vi.cantidad) as vendido, SUM(vi.total) as total
+       FROM venta_items vi
+       JOIN ventas v ON vi.venta_id = v.id
+       WHERE DATE_TRUNC('month', v.created_at) = DATE_TRUNC('month', NOW())
+       GROUP BY vi.nombre ORDER BY vendido DESC LIMIT 5`
+    )
+
+    // Stock bajo
+    const stockBajo = await pool.query(
+      `SELECT COUNT(*) as cantidad FROM productos 
+       WHERE stock <= stock_min AND activo = true`
+    )
+
+    // Sin stock
+    const sinStock = await pool.query(
+      `SELECT COUNT(*) as cantidad FROM productos 
+       WHERE stock = 0 AND activo = true`
+    )
+
+    // Total clientes
+    const totalClientes = await pool.query(
+      `SELECT COUNT(*) as cantidad FROM clientes WHERE activo = true`
+    )
+
+    res.json({
+      hoy: ventasHoy.rows[0],
+      mes: ventasMes.rows[0],
+      ventas7dias: ventas7dias.rows,
+      top_productos: topProductos.rows,
+      stock_bajo: parseInt(stockBajo.rows[0].cantidad),
+      sin_stock: parseInt(sinStock.rows[0].cantidad),
+      total_clientes: parseInt(totalClientes.rows[0].cantidad),
+    })
+
+  } catch (err) {
+    console.error('Error dashboard:', err.message)
+    res.status(500).json({ error: 'Error interno del servidor' })
+  }
+}
+
+module.exports = { crearVenta, getVentas, getVenta, getReporte, getDashboard }
