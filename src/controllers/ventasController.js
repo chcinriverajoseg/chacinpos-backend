@@ -127,18 +127,31 @@ const getReporte = async (req, res) => {
     res.status(500).json({ error: 'Error interno del servidor' })
   }
 }
-
 const getDashboard = async (req, res) => {
   try {
     const hoy = new Date().toISOString().split('T')[0]
 
     // Ventas de hoy
     const ventasHoy = await pool.query(
-      `SELECT COUNT(*) as transacciones, 
+      `SELECT COUNT(*) as transacciones,
        COALESCE(SUM(total), 0) as total,
        COALESCE(SUM(neto), 0) as neto,
        COALESCE(SUM(iva), 0) as iva
        FROM ventas WHERE DATE(created_at) = $1`, [hoy]
+    )
+
+    // Ventas semana actual
+    const ventasSemana = await pool.query(
+      `SELECT COALESCE(SUM(total), 0) as total, COUNT(*) as transacciones
+       FROM ventas WHERE created_at >= DATE_TRUNC('week', NOW())`
+    )
+
+    // Ventas semana anterior
+    const ventasSemanaAnterior = await pool.query(
+      `SELECT COALESCE(SUM(total), 0) as total
+       FROM ventas
+       WHERE created_at >= DATE_TRUNC('week', NOW()) - INTERVAL '7 days'
+       AND created_at < DATE_TRUNC('week', NOW())`
     )
 
     // Ventas últimos 7 días
@@ -152,9 +165,34 @@ const getDashboard = async (req, res) => {
        ORDER BY fecha ASC`
     )
 
+    // Ventas por mes (últimos 6 meses)
+    const ventasPorMes = await pool.query(
+      `SELECT TO_CHAR(DATE_TRUNC('month', created_at), 'Mon') as mes,
+       COALESCE(SUM(total), 0) as total,
+       COUNT(*) as transacciones
+       FROM ventas
+       WHERE created_at >= NOW() - INTERVAL '6 months'
+       GROUP BY DATE_TRUNC('month', created_at)
+       ORDER BY DATE_TRUNC('month', created_at) ASC`
+    )
+
+    // Ventas por categoría del mes
+    const ventasPorCategoria = await pool.query(
+      `SELECT p.categoria,
+       COALESCE(SUM(vi.total), 0) as total,
+       SUM(vi.cantidad) as cantidad
+       FROM venta_items vi
+       JOIN productos p ON vi.producto_id = p.id
+       JOIN ventas v ON vi.venta_id = v.id
+       WHERE DATE_TRUNC('month', v.created_at) = DATE_TRUNC('month', NOW())
+       GROUP BY p.categoria
+       ORDER BY total DESC LIMIT 6`
+    )
+
     // Ventas del mes actual
     const ventasMes = await pool.query(
       `SELECT COALESCE(SUM(total), 0) as total,
+       COALESCE(SUM(neto), 0) as neto,
        COUNT(*) as transacciones
        FROM ventas
        WHERE DATE_TRUNC('month', created_at) = DATE_TRUNC('month', NOW())`
@@ -171,13 +209,13 @@ const getDashboard = async (req, res) => {
 
     // Stock bajo
     const stockBajo = await pool.query(
-      `SELECT COUNT(*) as cantidad FROM productos 
+      `SELECT COUNT(*) as cantidad FROM productos
        WHERE stock <= stock_min AND activo = true`
     )
 
     // Sin stock
     const sinStock = await pool.query(
-      `SELECT COUNT(*) as cantidad FROM productos 
+      `SELECT COUNT(*) as cantidad FROM productos
        WHERE stock = 0 AND activo = true`
     )
 
@@ -186,14 +224,28 @@ const getDashboard = async (req, res) => {
       `SELECT COUNT(*) as cantidad FROM clientes WHERE activo = true`
     )
 
+    // Utilidad del día
+    const utilidadDia = await pool.query(
+      `SELECT COALESCE(SUM(vi.total - (vi.cantidad * p.costo)), 0) as utilidad
+       FROM venta_items vi
+       JOIN productos p ON vi.producto_id = p.id
+       JOIN ventas v ON vi.venta_id = v.id
+       WHERE DATE(v.created_at) = $1`, [hoy]
+    )
+
     res.json({
       hoy: ventasHoy.rows[0],
+      semana: ventasSemana.rows[0],
+      semana_anterior: ventasSemanaAnterior.rows[0],
       mes: ventasMes.rows[0],
       ventas7dias: ventas7dias.rows,
+      ventas_por_mes: ventasPorMes.rows,
+      ventas_por_categoria: ventasPorCategoria.rows,
       top_productos: topProductos.rows,
       stock_bajo: parseInt(stockBajo.rows[0].cantidad),
       sin_stock: parseInt(sinStock.rows[0].cantidad),
       total_clientes: parseInt(totalClientes.rows[0].cantidad),
+      utilidad_dia: parseFloat(utilidadDia.rows[0].utilidad),
     })
 
   } catch (err) {
