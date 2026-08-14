@@ -11,6 +11,7 @@ const usuariosRoutes    = require('./routes/usuarios')
 const comprasRoutes = require('./routes/compras')
 const configRoutes = require('./routes/config')
 const turnosRoutes = require('./routes/turnos')
+const alertasRoutes = require('./routes/alertas')
 
 
 const app = express()
@@ -38,6 +39,7 @@ app.use('/api/usuarios',    usuariosRoutes)
 app.use('/api/compras', comprasRoutes)
 app.use('/api/config', configRoutes)
 app.use('/api/turnos', turnosRoutes)
+app.use('/api/alertas', alertasRoutes)
 
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', mensaje: 'ChacinPOS API funcionando ✅' })
