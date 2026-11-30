@@ -1,13 +1,94 @@
 const pool = require('../config/db')
+const { hoyChile, local, AHORA } = require('../utils/fechas')
+
+// ─── Cálculos de venta (siempre en el servidor) ────────────────────────────
+// precio de 'unidad' es por unidad, de 'kilo' es por kg y de 'peso' es por 100 g.
+// cantidad: unidades, kilos o gramos según el tipo.
+const totalLinea = (tipo, precio, cantidad) => {
+  if (tipo === 'peso') return Math.round(precio * (cantidad / 100))
+  return Math.round(precio * cantidad)
+}
+
+// Cuánto stock se descuenta. El stock de 'kilo' y 'peso' se lleva en kilos.
+const cantidadStock = (tipo, cantidad) => {
+  if (tipo === 'peso') return cantidad / 1000
+  return cantidad
+}
+
+const calcIVA = (total) => Math.round(total * 19 / 119)
 
 const crearVenta = async (req, res) => {
-  const { tipo, items, total, neto, iva, recibido, vuelto, cliente, billetes_recibidos, billetes_vuelto } = req.body
+  const { tipo, items, recibido, cliente, billetes_recibidos, billetes_vuelto } = req.body
+
+  // Validar el carro antes de tocar la base de datos
+  if (!Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'La venta no tiene productos' })
+  }
+  for (const item of items) {
+    const cant = Number(item.cantidad)
+    if (!item.id || !Number.isFinite(cant) || cant <= 0) {
+      return res.status(400).json({ error: 'Hay un producto con cantidad inválida' })
+    }
+  }
+
   const client = await pool.connect()
 
   try {
     await client.query('BEGIN')
 
-    // Obtener último folio
+    // Precios y stock salen de la base de datos, nunca del navegador.
+    // FOR UPDATE bloquea los productos para que dos cajas no vendan el mismo stock a la vez.
+    const ids = [...new Set(items.map(i => i.id))]
+    const prodRes = await client.query(
+      'SELECT id, nombre, tipo, precio, stock FROM productos WHERE id = ANY($1) AND activo = true FOR UPDATE',
+      [ids]
+    )
+    const productos = new Map(prodRes.rows.map(p => [String(p.id), p]))
+
+    // Calcular líneas y totales, y revisar stock
+    const lineas = []
+    const descuentos = new Map()
+    for (const item of items) {
+      const prod = productos.get(String(item.id))
+      if (!prod) {
+        await client.query('ROLLBACK')
+        return res.status(400).json({ error: `El producto "${item.nombre || item.id}" ya no está disponible` })
+      }
+      const cantidad = Number(item.cantidad)
+      const precio = Number(prod.precio)
+      lineas.push({
+        producto_id: prod.id,
+        nombre: prod.nombre,
+        tipo: prod.tipo,
+        cantidad,
+        precio,
+        total: totalLinea(prod.tipo, precio, cantidad),
+      })
+      const key = String(prod.id)
+      descuentos.set(key, (descuentos.get(key) || 0) + cantidadStock(prod.tipo, cantidad))
+    }
+
+    for (const [key, descontar] of descuentos) {
+      const prod = productos.get(key)
+      const disponible = Number(prod.stock)
+      if (disponible - descontar < -0.0005) {
+        await client.query('ROLLBACK')
+        const unidad = prod.tipo === 'unidad' ? 'unid.' : 'kg'
+        return res.status(400).json({
+          error: `Stock insuficiente para "${prod.nombre}" (disponible: ${disponible} ${unidad})`,
+        })
+      }
+    }
+
+    const total = lineas.reduce((s, l) => s + l.total, 0)
+    const iva = calcIVA(total)
+    const neto = total - iva
+    const recibidoNum = Number(recibido) || 0
+    const vuelto = Math.max(0, recibidoNum - total)
+
+    // Folio: se bloquea la tabla de ventas solo para leer el último folio,
+    // así dos ventas simultáneas no pueden quedar con el mismo número.
+    await client.query('LOCK TABLE ventas IN SHARE ROW EXCLUSIVE MODE')
     const folioRes = await client.query('SELECT COALESCE(MAX(folio), 1000) + 1 AS folio FROM ventas')
     const folio = folioRes.rows[0].folio
 
@@ -15,22 +96,23 @@ const crearVenta = async (req, res) => {
     const ventaRes = await client.query(
       `INSERT INTO ventas (folio, tipo, total, neto, iva, recibido, vuelto, cliente_nombre, cliente_rut, cliente_giro, usuario_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
-      [folio, tipo, total, neto, iva, recibido, vuelto,
+      [folio, tipo, total, neto, iva, recibidoNum, vuelto,
        cliente?.nombre, cliente?.rut, cliente?.giro, req.usuario?.id]
     )
     const venta = ventaRes.rows[0]
 
-    // Insertar items y descontar stock
-    for (const item of items) {
+    // Insertar items
+    for (const l of lineas) {
       await client.query(
         `INSERT INTO venta_items (venta_id, producto_id, nombre, cantidad, precio, total)
          VALUES ($1, $2, $3, $4, $5, $6)`,
-        [venta.id, item.id, item.nombre, item.cantidad, item.precio, item.precio * item.cantidad]
+        [venta.id, l.producto_id, l.nombre, l.cantidad, l.precio, l.total]
       )
-      await client.query(
-        'UPDATE productos SET stock = stock - $1 WHERE id = $2',
-        [item.tipo === 'unidad' ? item.cantidad : 1, item.id]
-      )
+    }
+
+    // Descontar stock con la cantidad real (unidades o kilos)
+    for (const [key, descontar] of descuentos) {
+      await client.query('UPDATE productos SET stock = stock - $1 WHERE id = $2', [descontar, key])
     }
 
     // Registrar billetes recibidos
@@ -63,7 +145,7 @@ const crearVenta = async (req, res) => {
     )
 
     await client.query('COMMIT')
-    res.status(201).json({ venta, folio })
+    res.status(201).json({ venta, folio, items: lineas })
 
   } catch (err) {
     await client.query('ROLLBACK')
@@ -107,16 +189,16 @@ const getVenta = async (req, res) => {
 
 const getReporte = async (req, res) => {
   try {
-    const hoy = new Date().toISOString().split('T')[0]
+    const hoy = hoyChile()
     const totalDia = await pool.query(
       `SELECT COUNT(*) as transacciones, SUM(total) as total, SUM(neto) as neto, SUM(iva) as iva
-       FROM ventas WHERE DATE(created_at) = $1`, [hoy]
+       FROM ventas WHERE DATE(${local('created_at')}) = $1`, [hoy]
     )
     const topProductos = await pool.query(
       `SELECT vi.nombre, SUM(vi.cantidad) as vendido, SUM(vi.total) as total
        FROM venta_items vi
        JOIN ventas v ON vi.venta_id = v.id
-       WHERE DATE(v.created_at) = $1
+       WHERE DATE(${local('v.created_at')}) = $1
        GROUP BY vi.nombre ORDER BY vendido DESC LIMIT 5`, [hoy]
     )
     res.json({
@@ -129,7 +211,7 @@ const getReporte = async (req, res) => {
 }
 const getDashboard = async (req, res) => {
   try {
-    const hoy = new Date().toISOString().split('T')[0]
+    const hoy = hoyChile()
 
     // Ventas de hoy
     const ventasHoy = await pool.query(
@@ -137,43 +219,43 @@ const getDashboard = async (req, res) => {
        COALESCE(SUM(total), 0) as total,
        COALESCE(SUM(neto), 0) as neto,
        COALESCE(SUM(iva), 0) as iva
-       FROM ventas WHERE DATE(created_at) = $1`, [hoy]
+       FROM ventas WHERE DATE(${local('created_at')}) = $1`, [hoy]
     )
 
     // Ventas semana actual
     const ventasSemana = await pool.query(
       `SELECT COALESCE(SUM(total), 0) as total, COUNT(*) as transacciones
-       FROM ventas WHERE created_at >= DATE_TRUNC('week', NOW())`
+       FROM ventas WHERE ${local('created_at')} >= DATE_TRUNC('week', ${AHORA})`
     )
 
     // Ventas semana anterior
     const ventasSemanaAnterior = await pool.query(
       `SELECT COALESCE(SUM(total), 0) as total
        FROM ventas
-       WHERE created_at >= DATE_TRUNC('week', NOW()) - INTERVAL '7 days'
-       AND created_at < DATE_TRUNC('week', NOW())`
+       WHERE ${local('created_at')} >= DATE_TRUNC('week', ${AHORA}) - INTERVAL '7 days'
+       AND ${local('created_at')} < DATE_TRUNC('week', ${AHORA})`
     )
 
     // Ventas últimos 7 días
     const ventas7dias = await pool.query(
-      `SELECT DATE(created_at) as fecha,
+      `SELECT DATE(${local('created_at')}) as fecha,
        COUNT(*) as transacciones,
        COALESCE(SUM(total), 0) as total
        FROM ventas
-       WHERE created_at >= NOW() - INTERVAL '7 days'
-       GROUP BY DATE(created_at)
+       WHERE ${local('created_at')} >= ${AHORA} - INTERVAL '7 days'
+       GROUP BY DATE(${local('created_at')})
        ORDER BY fecha ASC`
     )
 
     // Ventas por mes (últimos 6 meses)
     const ventasPorMes = await pool.query(
-      `SELECT TO_CHAR(DATE_TRUNC('month', created_at), 'Mon') as mes,
+      `SELECT TO_CHAR(DATE_TRUNC('month', ${local('created_at')}), 'Mon') as mes,
        COALESCE(SUM(total), 0) as total,
        COUNT(*) as transacciones
        FROM ventas
-       WHERE created_at >= NOW() - INTERVAL '6 months'
-       GROUP BY DATE_TRUNC('month', created_at)
-       ORDER BY DATE_TRUNC('month', created_at) ASC`
+       WHERE ${local('created_at')} >= ${AHORA} - INTERVAL '6 months'
+       GROUP BY DATE_TRUNC('month', ${local('created_at')})
+       ORDER BY DATE_TRUNC('month', ${local('created_at')}) ASC`
     )
 
     // Ventas por categoría del mes
@@ -184,7 +266,7 @@ const getDashboard = async (req, res) => {
        FROM venta_items vi
        JOIN productos p ON vi.producto_id = p.id
        JOIN ventas v ON vi.venta_id = v.id
-       WHERE DATE_TRUNC('month', v.created_at) = DATE_TRUNC('month', NOW())
+       WHERE DATE_TRUNC('month', ${local('v.created_at')}) = DATE_TRUNC('month', ${AHORA})
        GROUP BY p.categoria
        ORDER BY total DESC LIMIT 6`
     )
@@ -195,7 +277,7 @@ const getDashboard = async (req, res) => {
        COALESCE(SUM(neto), 0) as neto,
        COUNT(*) as transacciones
        FROM ventas
-       WHERE DATE_TRUNC('month', created_at) = DATE_TRUNC('month', NOW())`
+       WHERE DATE_TRUNC('month', ${local('created_at')}) = DATE_TRUNC('month', ${AHORA})`
     )
 
     // Top 5 productos del mes
@@ -203,7 +285,7 @@ const getDashboard = async (req, res) => {
       `SELECT vi.nombre, SUM(vi.cantidad) as vendido, SUM(vi.total) as total
        FROM venta_items vi
        JOIN ventas v ON vi.venta_id = v.id
-       WHERE DATE_TRUNC('month', v.created_at) = DATE_TRUNC('month', NOW())
+       WHERE DATE_TRUNC('month', ${local('v.created_at')}) = DATE_TRUNC('month', ${AHORA})
        GROUP BY vi.nombre ORDER BY vendido DESC LIMIT 5`
     )
 
@@ -226,11 +308,11 @@ const getDashboard = async (req, res) => {
 
     // Utilidad del día
     const utilidadDia = await pool.query(
-      `SELECT COALESCE(SUM(vi.total - (vi.cantidad * p.costo)), 0) as utilidad
+      `SELECT COALESCE(SUM(vi.total - (CASE WHEN p.tipo = 'peso' THEN vi.cantidad / 100.0 ELSE vi.cantidad END) * p.costo), 0) as utilidad
        FROM venta_items vi
        JOIN productos p ON vi.producto_id = p.id
        JOIN ventas v ON vi.venta_id = v.id
-       WHERE DATE(v.created_at) = $1`, [hoy]
+       WHERE DATE(${local('v.created_at')}) = $1`, [hoy]
     )
 
     res.json({

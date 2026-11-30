@@ -2,6 +2,7 @@ const express = require('express')
 const router = express.Router()
 const pool = require('../config/db')
 const { verificarToken, verificarRol } = require('../middlewares/auth')
+const { local } = require('../utils/fechas')
 
 // Listar sucursales
 router.get('/', verificarToken, async (req, res) => {
@@ -72,9 +73,9 @@ router.get('/:id/reporte', verificarToken, async (req, res) => {
   try {
     const sucursal = await pool.query('SELECT * FROM sucursales WHERE id = $1', [id])
     const ventas   = await pool.query(
-      `SELECT DATE(created_at) as fecha, COUNT(*) as transacciones, SUM(total) as total
+      `SELECT DATE(${local('created_at')}) as fecha, COUNT(*) as transacciones, SUM(total) as total
        FROM ventas WHERE sucursal_id = $1
-       GROUP BY DATE(created_at) ORDER BY fecha DESC LIMIT 30`, [id]
+       GROUP BY DATE(${local('created_at')}) ORDER BY fecha DESC LIMIT 30`, [id]
     )
     const usuarios = await pool.query(
       'SELECT id, nombre, email, rol FROM usuarios WHERE sucursal_id = $1', [id]

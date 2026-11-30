@@ -2,6 +2,7 @@ const express = require('express')
 const router = express.Router()
 const pool = require('../config/db')
 const { verificarToken, verificarRol } = require('../middlewares/auth')
+const { local, AHORA } = require('../utils/fechas')
 
 // Obtener alertas
 router.get('/', verificarToken, async (req, res) => {
@@ -89,7 +90,7 @@ router.post('/verificar', verificarToken, verificarRol('administrador'), async (
       `SELECT v.*, u.nombre FROM ventas v
        LEFT JOIN usuarios u ON v.usuario_id = u.id
        WHERE v.total > 500000
-       AND DATE(v.created_at) = CURRENT_DATE`
+       AND DATE(${local('v.created_at')}) = DATE(${AHORA})`
     )
     for (const venta of ventasAltas.rows) {
       await pool.query(

@@ -41,7 +41,10 @@ router.post('/emitir', verificarToken, async (req, res) => {
 
     // Obtener venta
     const ventaRes = await client.query('SELECT * FROM ventas WHERE id = $1', [venta_id])
-    if (ventaRes.rows.length === 0) return res.status(404).json({ error: 'Venta no encontrada' })
+    if (ventaRes.rows.length === 0) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ error: 'Venta no encontrada' })
+    }
     const venta = ventaRes.rows[0]
 
     // Obtener items de la venta
@@ -58,12 +61,14 @@ router.post('/emitir', verificarToken, async (req, res) => {
       [tipo_dte]
     )
     if (folioRes.rows.length === 0) {
+      await client.query('ROLLBACK')
       return res.status(400).json({ error: 'No hay folios disponibles' })
     }
     const folioData = folioRes.rows[0]
     const folio = folioData.folio_actual
 
     if (folio > folioData.folio_hasta) {
+      await client.query('ROLLBACK')
       return res.status(400).json({ error: 'Folios agotados — solicita nuevos CAF al SII' })
     }
 
@@ -155,11 +160,16 @@ router.get('/folios', verificarToken, async (req, res) => {
 })
 
 // Función para generar XML DTE estructura SII Chile
+// Escapa caracteres especiales para que un nombre como "Pan & Queso" no rompa el XML
+const xml = (v) => String(v ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+
 function generarXMLDTE({ tipo_dte, folio, fecha, emisor, receptor, items, monto_neto, monto_iva, monto_total }) {
   const detalles = items.map((item, i) => `
     <Detalle>
       <NroLinDet>${i + 1}</NroLinDet>
-      <NmbItem>${item.nombre}</NmbItem>
+      <NmbItem>${xml(item.nombre)}</NmbItem>
       <QtyItem>${item.cantidad}</QtyItem>
       <PrcItem>${item.precio}</PrcItem>
       <MontoItem>${item.total}</MontoItem>
@@ -176,15 +186,15 @@ function generarXMLDTE({ tipo_dte, folio, fecha, emisor, receptor, items, monto_
         <IndServicio>3</IndServicio>
       </IdDoc>
       <Emisor>
-        <RUTEmisor>${emisor.rut}</RUTEmisor>
-        <RznSoc>${emisor.razon_social}</RznSoc>
-        <GiroEmis>${emisor.giro}</GiroEmis>
-        <DirOrigen>${emisor.direccion}</DirOrigen>
+        <RUTEmisor>${xml(emisor.rut)}</RUTEmisor>
+        <RznSoc>${xml(emisor.razon_social)}</RznSoc>
+        <GiroEmis>${xml(emisor.giro)}</GiroEmis>
+        <DirOrigen>${xml(emisor.direccion)}</DirOrigen>
       </Emisor>
       <Receptor>
-        <RUTRecep>${receptor.rut}</RUTRecep>
-        <RznSocRecep>${receptor.razon_social}</RznSocRecep>
-        <DirRecep>${receptor.direccion}</DirRecep>
+        <RUTRecep>${xml(receptor.rut)}</RUTRecep>
+        <RznSocRecep>${xml(receptor.razon_social)}</RznSocRecep>
+        <DirRecep>${xml(receptor.direccion)}</DirRecep>
       </Receptor>
       <Totales>
         <MntNeto>${Math.round(monto_neto)}</MntNeto>

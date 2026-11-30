@@ -37,15 +37,27 @@ router.post('/cerrar', verificarToken, async (req, res) => {
     if (turnoRes.rows.length === 0) return res.status(404).json({ error: 'Turno no encontrado' })
     const turno = turnoRes.rows[0]
 
+    // Solo el dueño del turno (o un administrador) puede cerrarlo, y solo si sigue abierto
+    if (turno.usuario_id !== req.usuario.id && req.usuario.rol !== 'administrador') {
+      return res.status(403).json({ error: 'No puedes cerrar el turno de otro usuario' })
+    }
+    if (turno.estado !== 'abierto') {
+      return res.status(400).json({ error: 'Este turno ya está cerrado' })
+    }
+    const totalReal = Number(total_real)
+    if (!Number.isFinite(totalReal) || totalReal < 0) {
+      return res.status(400).json({ error: 'El monto contado no es válido' })
+    }
+
     // Calcular total ventas del turno
     const ventasRes = await pool.query(
       `SELECT COALESCE(SUM(total), 0) as total FROM ventas
        WHERE created_at >= $1 AND usuario_id = $2`,
-      [turno.fecha_apertura, req.usuario.id]
+      [turno.fecha_apertura, turno.usuario_id]
     )
     const total_ventas   = parseFloat(ventasRes.rows[0].total)
     const total_esperado = parseFloat(turno.fondo_inicial) + total_ventas
-    const diferencia     = parseFloat(total_real) - total_esperado
+    const diferencia     = totalReal - total_esperado
 
     const resultado = await pool.query(
       `UPDATE turnos SET
@@ -58,7 +70,7 @@ router.post('/cerrar', verificarToken, async (req, res) => {
         observaciones = $5,
         detalle_billetes = $6
        WHERE id = $7 RETURNING *`,
-      [total_ventas, total_esperado, total_real, diferencia, observaciones, JSON.stringify(detalle_real), turno_id]
+      [total_ventas, total_esperado, totalReal, diferencia, observaciones, JSON.stringify(detalle_real), turno_id]
     )
 
     res.json({ turno: resultado.rows[0], diferencia, total_ventas, total_esperado })
