@@ -1,4 +1,8 @@
-const { Pool } = require('pg')
+const { Pool, types } = require('pg')
+
+// PostgreSQL devuelve los NUMERIC como texto ("54.000").
+// En pantalla eso se lee como "cincuenta y cuatro mil", así que los convertimos a número.
+types.setTypeParser(1700, (v) => (v === null ? null : parseFloat(v)))
 require('dotenv').config()
 
 const pool = new Pool({
