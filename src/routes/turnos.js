@@ -49,14 +49,30 @@ router.post('/cerrar', verificarToken, async (req, res) => {
       return res.status(400).json({ error: 'El monto contado no es válido' })
     }
 
-    // Calcular total ventas del turno
+    // Ventas del turno, separadas por medio de pago.
+    // Solo el efectivo debería estar en la caja; tarjeta y transferencia no.
     const ventasRes = await pool.query(
       `SELECT COALESCE(SUM(total), 0) as total FROM ventas
        WHERE created_at >= $1 AND usuario_id = $2`,
       [turno.fecha_apertura, turno.usuario_id]
     )
+    const mediosRes = await pool.query(
+      `SELECT medio, COALESCE(SUM(monto), 0) AS total FROM (
+         SELECT vp.medio, vp.monto
+         FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id
+         WHERE v.created_at >= $1 AND v.usuario_id = $2
+         UNION ALL
+         SELECT 'efectivo', v.total FROM ventas v
+         WHERE v.created_at >= $1 AND v.usuario_id = $2
+           AND NOT EXISTS (SELECT 1 FROM venta_pagos vp WHERE vp.venta_id = v.id)
+       ) x GROUP BY medio`,
+      [turno.fecha_apertura, turno.usuario_id]
+    )
+    const por_medio = { efectivo: 0, tarjeta: 0, transferencia: 0 }
+    mediosRes.rows.forEach(r => { por_medio[r.medio] = Number(r.total) })
+
     const total_ventas   = parseFloat(ventasRes.rows[0].total)
-    const total_esperado = parseFloat(turno.fondo_inicial) + total_ventas
+    const total_esperado = parseFloat(turno.fondo_inicial) + por_medio.efectivo
     const diferencia     = totalReal - total_esperado
 
     const resultado = await pool.query(
@@ -73,7 +89,7 @@ router.post('/cerrar', verificarToken, async (req, res) => {
       [total_ventas, total_esperado, totalReal, diferencia, observaciones, JSON.stringify(detalle_real), turno_id]
     )
 
-    res.json({ turno: resultado.rows[0], diferencia, total_ventas, total_esperado })
+    res.json({ turno: resultado.rows[0], diferencia, total_ventas, total_esperado, por_medio })
   } catch (err) {
     console.error('Error cerrando turno:', err.message)
     res.status(500).json({ error: 'Error interno del servidor' })

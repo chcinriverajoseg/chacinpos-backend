@@ -17,8 +17,49 @@ const cantidadStock = (tipo, cantidad) => {
 
 const calcIVA = (total) => Math.round(total * 19 / 119)
 
+const MEDIOS = ['efectivo', 'tarjeta', 'transferencia']
+
+// Calcula cómo se pagó una venta.
+// pagos: [{ medio, monto }]. En efectivo, "monto" es lo que entregó el cliente (puede haber vuelto).
+// Tarjeta y transferencia no dan vuelto, así que no pueden superar el total.
+const resolverPagos = (pagosIn, recibidoLegacy, total) => {
+  const lista = Array.isArray(pagosIn) && pagosIn.length > 0
+    ? pagosIn
+    : [{ medio: 'efectivo', monto: recibidoLegacy }]   // compatibilidad con la versión anterior
+
+  const suma = { efectivo: 0, tarjeta: 0, transferencia: 0 }
+  for (const p of lista) {
+    const monto = Math.round(Number(p?.monto) || 0)
+    if (!MEDIOS.includes(p?.medio)) return { error: `Medio de pago no válido: ${p?.medio}` }
+    if (monto < 0) return { error: 'Hay un monto de pago negativo' }
+    suma[p.medio] += monto
+  }
+
+  const noEfectivo = suma.tarjeta + suma.transferencia
+  if (noEfectivo > total) {
+    return { error: 'Tarjeta y transferencia no pueden superar el total de la venta' }
+  }
+  const efectivoAplicado = total - noEfectivo
+  if (suma.efectivo < efectivoAplicado) {
+    return { error: `Falta por cobrar $${(efectivoAplicado - suma.efectivo).toLocaleString('es-CL')}` }
+  }
+
+  // Lo que queda registrado por medio suma exactamente el total
+  const pagos = []
+  if (efectivoAplicado > 0)    pagos.push({ medio: 'efectivo',      monto: efectivoAplicado })
+  if (suma.tarjeta > 0)        pagos.push({ medio: 'tarjeta',       monto: suma.tarjeta })
+  if (suma.transferencia > 0)  pagos.push({ medio: 'transferencia', monto: suma.transferencia })
+
+  return {
+    pagos,
+    recibido: suma.efectivo,
+    vuelto: suma.efectivo - efectivoAplicado,
+    medio_pago: pagos.length === 1 ? pagos[0].medio : (pagos.length === 0 ? 'efectivo' : 'mixto'),
+  }
+}
+
 const crearVenta = async (req, res) => {
-  const { tipo, items, recibido, cliente, billetes_recibidos, billetes_vuelto } = req.body
+  const { tipo, items, recibido, pagos, cliente, billetes_recibidos, billetes_vuelto } = req.body
 
   // Validar el carro antes de tocar la base de datos
   if (!Array.isArray(items) || items.length === 0) {
@@ -83,8 +124,13 @@ const crearVenta = async (req, res) => {
     const total = lineas.reduce((s, l) => s + l.total, 0)
     const iva = calcIVA(total)
     const neto = total - iva
-    const recibidoNum = Number(recibido) || 0
-    const vuelto = Math.max(0, recibidoNum - total)
+    const pago = resolverPagos(pagos, recibido, total)
+    if (pago.error) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ error: pago.error })
+    }
+    const recibidoNum = pago.recibido
+    const vuelto = pago.vuelto
 
     // Folio: se bloquea la tabla de ventas solo para leer el último folio,
     // así dos ventas simultáneas no pueden quedar con el mismo número.
@@ -94,12 +140,20 @@ const crearVenta = async (req, res) => {
 
     // Crear venta
     const ventaRes = await client.query(
-      `INSERT INTO ventas (folio, tipo, total, neto, iva, recibido, vuelto, cliente_nombre, cliente_rut, cliente_giro, usuario_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      `INSERT INTO ventas (folio, tipo, total, neto, iva, recibido, vuelto, cliente_nombre, cliente_rut, cliente_giro, usuario_id, medio_pago)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
       [folio, tipo, total, neto, iva, recibidoNum, vuelto,
-       cliente?.nombre, cliente?.rut, cliente?.giro, req.usuario?.id]
+       cliente?.nombre, cliente?.rut, cliente?.giro, req.usuario?.id, pago.medio_pago]
     )
     const venta = ventaRes.rows[0]
+
+    // Guardar cómo se pagó
+    for (const p of pago.pagos) {
+      await client.query(
+        'INSERT INTO venta_pagos (venta_id, medio, monto) VALUES ($1, $2, $3)',
+        [venta.id, p.medio, p.monto]
+      )
+    }
 
     // Insertar items
     for (const l of lineas) {
@@ -145,7 +199,7 @@ const crearVenta = async (req, res) => {
     )
 
     await client.query('COMMIT')
-    res.status(201).json({ venta, folio, items: lineas })
+    res.status(201).json({ venta, folio, items: lineas, pagos: pago.pagos })
 
   } catch (err) {
     await client.query('ROLLBACK')
@@ -201,9 +255,25 @@ const getReporte = async (req, res) => {
        WHERE DATE(${local('v.created_at')}) = $1
        GROUP BY vi.nombre ORDER BY vendido DESC LIMIT 5`, [hoy]
     )
+    // Cuánto entró por cada medio de pago (las ventas antiguas, sin detalle, cuentan como efectivo)
+    const porMedio = await pool.query(
+      `SELECT medio, COALESCE(SUM(monto), 0) AS total FROM (
+         SELECT vp.medio, vp.monto
+         FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id
+         WHERE DATE(${local('v.created_at')}) = $1
+         UNION ALL
+         SELECT 'efectivo', v.total FROM ventas v
+         WHERE DATE(${local('v.created_at')}) = $1
+           AND NOT EXISTS (SELECT 1 FROM venta_pagos vp WHERE vp.venta_id = v.id)
+       ) x GROUP BY medio`, [hoy]
+    )
+    const por_medio = { efectivo: 0, tarjeta: 0, transferencia: 0 }
+    porMedio.rows.forEach(r => { por_medio[r.medio] = Number(r.total) })
+
     res.json({
       resumen: totalDia.rows[0],
-      top_productos: topProductos.rows
+      top_productos: topProductos.rows,
+      por_medio,
     })
   } catch (err) {
     res.status(500).json({ error: 'Error interno del servidor' })
