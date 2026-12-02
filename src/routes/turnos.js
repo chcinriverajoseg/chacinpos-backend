@@ -3,6 +3,42 @@ const router = express.Router()
 const pool = require('../config/db')
 const { verificarToken } = require('../middlewares/auth')
 
+// Resumen de un turno calculado en el servidor.
+// Es el MISMO cálculo que se usa en pantalla y al cerrar, así los números siempre coinciden.
+// Las ventas antiguas sin detalle de pago se cuentan como efectivo.
+async function resumenTurno(turno) {
+  const params = [turno.fecha_apertura, turno.usuario_id]
+  const ventasRes = await pool.query(
+    `SELECT COUNT(*)::int AS transacciones, COALESCE(SUM(total), 0) AS total
+     FROM ventas WHERE created_at >= $1 AND usuario_id = $2`,
+    params
+  )
+  const mediosRes = await pool.query(
+    `SELECT medio, COALESCE(SUM(monto), 0) AS total FROM (
+       SELECT vp.medio, vp.monto
+       FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id
+       WHERE v.created_at >= $1 AND v.usuario_id = $2
+       UNION ALL
+       SELECT 'efectivo', v.total FROM ventas v
+       WHERE v.created_at >= $1 AND v.usuario_id = $2
+         AND NOT EXISTS (SELECT 1 FROM venta_pagos vp WHERE vp.venta_id = v.id)
+     ) x GROUP BY medio`,
+    params
+  )
+  const por_medio = { efectivo: 0, tarjeta: 0, transferencia: 0 }
+  mediosRes.rows.forEach(r => { por_medio[r.medio] = Number(r.total) })
+
+  const fondo_inicial  = Number(turno.fondo_inicial) || 0
+  const total_ventas   = Number(ventasRes.rows[0].total) || 0
+  return {
+    fondo_inicial,
+    total_ventas,
+    transacciones: ventasRes.rows[0].transacciones,
+    por_medio,
+    total_esperado: fondo_inicial + por_medio.efectivo,   // efectivo que debería haber en la caja
+  }
+}
+
 // Abrir turno
 router.post('/abrir', verificarToken, async (req, res) => {
   const { fondo_inicial, detalle_billetes } = req.body
@@ -49,30 +85,7 @@ router.post('/cerrar', verificarToken, async (req, res) => {
       return res.status(400).json({ error: 'El monto contado no es válido' })
     }
 
-    // Ventas del turno, separadas por medio de pago.
-    // Solo el efectivo debería estar en la caja; tarjeta y transferencia no.
-    const ventasRes = await pool.query(
-      `SELECT COALESCE(SUM(total), 0) as total FROM ventas
-       WHERE created_at >= $1 AND usuario_id = $2`,
-      [turno.fecha_apertura, turno.usuario_id]
-    )
-    const mediosRes = await pool.query(
-      `SELECT medio, COALESCE(SUM(monto), 0) AS total FROM (
-         SELECT vp.medio, vp.monto
-         FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id
-         WHERE v.created_at >= $1 AND v.usuario_id = $2
-         UNION ALL
-         SELECT 'efectivo', v.total FROM ventas v
-         WHERE v.created_at >= $1 AND v.usuario_id = $2
-           AND NOT EXISTS (SELECT 1 FROM venta_pagos vp WHERE vp.venta_id = v.id)
-       ) x GROUP BY medio`,
-      [turno.fecha_apertura, turno.usuario_id]
-    )
-    const por_medio = { efectivo: 0, tarjeta: 0, transferencia: 0 }
-    mediosRes.rows.forEach(r => { por_medio[r.medio] = Number(r.total) })
-
-    const total_ventas   = parseFloat(ventasRes.rows[0].total)
-    const total_esperado = parseFloat(turno.fondo_inicial) + por_medio.efectivo
+    const { total_ventas, total_esperado, por_medio } = await resumenTurno(turno)
     const diferencia     = totalReal - total_esperado
 
     const resultado = await pool.query(
@@ -103,8 +116,11 @@ router.get('/activo', verificarToken, async (req, res) => {
       `SELECT * FROM turnos WHERE estado = 'abierto' AND usuario_id = $1 ORDER BY fecha_apertura DESC LIMIT 1`,
       [req.usuario.id]
     )
-    res.json({ turno: resultado.rows[0] || null })
+    const turno = resultado.rows[0] || null
+    const resumen = turno ? await resumenTurno(turno) : null
+    res.json({ turno, resumen })
   } catch (err) {
+    console.error('Error turno activo:', err.message)
     res.status(500).json({ error: 'Error interno del servidor' })
   }
 })
