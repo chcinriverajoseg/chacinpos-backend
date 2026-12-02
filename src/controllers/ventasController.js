@@ -212,15 +212,25 @@ const crearVenta = async (req, res) => {
 
 const getVentas = async (req, res) => {
   try {
-    const { fecha } = req.query
-    let query = `
-      SELECT v.*, u.nombre as cajero
+    // ?fecha=hoy o ?fecha=YYYY-MM-DD → solo las ventas de ese día (hora de Chile)
+    let { fecha } = req.query
+    if (fecha === 'hoy') fecha = hoyChile()
+    const filtrarFecha = typeof fecha === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fecha)
+
+    // Cada venta trae el detalle de cómo se pagó
+    const query = `
+      SELECT v.*, u.nombre as cajero,
+        COALESCE((
+          SELECT json_agg(json_build_object('medio', vp.medio, 'monto', vp.monto) ORDER BY vp.id)
+          FROM venta_pagos vp WHERE vp.venta_id = v.id
+        ), '[]'::json) AS pagos
       FROM ventas v
       LEFT JOIN usuarios u ON v.usuario_id = u.id
+      ${filtrarFecha ? `WHERE DATE(${local('v.created_at')}) = $1` : ''}
       ORDER BY v.created_at DESC
-      LIMIT 100
+      LIMIT 200
     `
-    const resultado = await pool.query(query)
+    const resultado = await pool.query(query, filtrarFecha ? [fecha] : [])
     res.json({ ventas: resultado.rows })
   } catch (err) {
     res.status(500).json({ error: 'Error interno del servidor' })
@@ -249,9 +259,10 @@ const getReporte = async (req, res) => {
        FROM ventas WHERE DATE(${local('created_at')}) = $1`, [hoy]
     )
     const topProductos = await pool.query(
-      `SELECT vi.nombre, SUM(vi.cantidad) as vendido, SUM(vi.total) as total
+      `SELECT vi.nombre, SUM(vi.cantidad) as vendido, SUM(vi.total) as total, MAX(p.tipo) as tipo
        FROM venta_items vi
        JOIN ventas v ON vi.venta_id = v.id
+       LEFT JOIN productos p ON vi.producto_id = p.id
        WHERE DATE(${local('v.created_at')}) = $1
        GROUP BY vi.nombre ORDER BY vendido DESC LIMIT 5`, [hoy]
     )
