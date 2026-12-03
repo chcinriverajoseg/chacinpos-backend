@@ -8,15 +8,13 @@ const { local } = require('../utils/fechas')
 router.get('/', verificarToken, async (req, res) => {
   try {
     const resultado = await pool.query(
+      // Subconsultas separadas: con dos JOIN el total vendido se multiplicaba por la cantidad de usuarios
       `SELECT s.*,
-       COUNT(DISTINCT u.id) as total_usuarios,
-       COUNT(DISTINCT v.id) as total_ventas,
-       COALESCE(SUM(v.total), 0) as total_vendido
+       (SELECT COUNT(*) FROM usuarios u WHERE u.sucursal_id = s.id AND u.activo = true)::int AS total_usuarios,
+       (SELECT COUNT(*) FROM ventas v WHERE v.sucursal_id = s.id)::int AS total_ventas,
+       (SELECT COALESCE(SUM(v.total), 0) FROM ventas v WHERE v.sucursal_id = s.id) AS total_vendido
        FROM sucursales s
-       LEFT JOIN usuarios u ON u.sucursal_id = s.id
-       LEFT JOIN ventas v ON v.sucursal_id = s.id
        WHERE s.activa = true
-       GROUP BY s.id
        ORDER BY s.created_at ASC`
     )
     res.json({ sucursales: resultado.rows })
@@ -62,6 +60,40 @@ router.delete('/:id', verificarToken, verificarRol('administrador'), async (req,
   try {
     await pool.query('UPDATE sucursales SET activa = false WHERE id = $1', [id])
     res.json({ mensaje: 'Sucursal desactivada' })
+  } catch (err) {
+    res.status(500).json({ error: 'Error interno del servidor' })
+  }
+})
+
+// Asignar a una sucursal las ventas antiguas que quedaron sin sucursal.
+// Usa la sucursal del cajero; si se indica sucursal_id, esa se usa para las que sigan sin asignar.
+router.post('/asignar-ventas', verificarToken, verificarRol('administrador'), async (req, res) => {
+  const { sucursal_id } = req.body || {}
+  try {
+    const porCajero = await pool.query(
+      `UPDATE ventas v SET sucursal_id = u.sucursal_id
+       FROM usuarios u
+       WHERE v.usuario_id = u.id AND v.sucursal_id IS NULL AND u.sucursal_id IS NOT NULL`
+    )
+    let resto = { rowCount: 0 }
+    if (sucursal_id) {
+      resto = await pool.query(
+        'UPDATE ventas SET sucursal_id = $1 WHERE sucursal_id IS NULL', [sucursal_id]
+      )
+    }
+    const pendientes = await pool.query('SELECT COUNT(*)::int AS n FROM ventas WHERE sucursal_id IS NULL')
+    res.json({ asignadas: porCajero.rowCount + resto.rowCount, sin_sucursal: pendientes.rows[0].n })
+  } catch (err) {
+    console.error('Error asignando ventas:', err.message)
+    res.status(500).json({ error: 'Error interno del servidor' })
+  }
+})
+
+// Ventas que todavía no tienen sucursal
+router.get('/sin-asignar', verificarToken, verificarRol('administrador'), async (req, res) => {
+  try {
+    const r = await pool.query('SELECT COUNT(*)::int AS n FROM ventas WHERE sucursal_id IS NULL')
+    res.json({ sin_sucursal: r.rows[0].n })
   } catch (err) {
     res.status(500).json({ error: 'Error interno del servidor' })
   }

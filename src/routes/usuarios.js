@@ -8,7 +8,9 @@ const { verificarToken, verificarRol } = require('../middlewares/auth')
 router.get('/', verificarToken, verificarRol('administrador'), async (req, res) => {
   try {
     const resultado = await pool.query(
-      'SELECT id, nombre, email, rol, activo, created_at FROM usuarios ORDER BY created_at DESC'
+      `SELECT u.id, u.nombre, u.email, u.rol, u.activo, u.created_at, u.sucursal_id, s.nombre AS sucursal
+       FROM usuarios u LEFT JOIN sucursales s ON s.id = u.sucursal_id
+       ORDER BY u.created_at DESC`
     )
     res.json({ usuarios: resultado.rows })
   } catch (err) {
@@ -17,7 +19,7 @@ router.get('/', verificarToken, verificarRol('administrador'), async (req, res) 
 })
 
 router.post('/', verificarToken, verificarRol('administrador'), async (req, res) => {
-  const { nombre, email, password, rol } = req.body
+  const { nombre, email, password, rol, sucursal_id } = req.body
   try {
     const existe = await pool.query('SELECT id FROM usuarios WHERE email = $1', [email])
     if (existe.rows.length > 0) {
@@ -25,8 +27,8 @@ router.post('/', verificarToken, verificarRol('administrador'), async (req, res)
     }
     const hash = await bcrypt.hash(password, 10)
     const resultado = await pool.query(
-      'INSERT INTO usuarios (nombre, email, password, rol) VALUES ($1,$2,$3,$4) RETURNING id, nombre, email, rol, activo',
-      [nombre, email, hash, rol || 'cajero']
+      'INSERT INTO usuarios (nombre, email, password, rol, sucursal_id) VALUES ($1,$2,$3,$4,$5) RETURNING id, nombre, email, rol, activo, sucursal_id',
+      [nombre, email, hash, rol || 'cajero', sucursal_id || null]
     )
     res.status(201).json({ usuario: resultado.rows[0] })
   } catch (err) {
@@ -36,11 +38,11 @@ router.post('/', verificarToken, verificarRol('administrador'), async (req, res)
 
 router.put('/:id', verificarToken, verificarRol('administrador'), async (req, res) => {
   const { id } = req.params
-  const { nombre, email, rol, activo } = req.body
+  const { nombre, email, rol, activo, sucursal_id } = req.body
   try {
     const resultado = await pool.query(
-      'UPDATE usuarios SET nombre=$1, email=$2, rol=$3, activo=$4 WHERE id=$5 RETURNING id, nombre, email, rol, activo',
-      [nombre, email, rol, activo, id]
+      'UPDATE usuarios SET nombre=$1, email=$2, rol=$3, activo=$4, sucursal_id=$5 WHERE id=$6 RETURNING id, nombre, email, rol, activo, sucursal_id',
+      [nombre, email, rol, activo, sucursal_id || null, id]
     )
     res.json({ usuario: resultado.rows[0] })
   } catch (err) {

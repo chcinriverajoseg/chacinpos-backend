@@ -132,6 +132,19 @@ const crearVenta = async (req, res) => {
     const recibidoNum = pago.recibido
     const vuelto = pago.vuelto
 
+    // Sucursal de la venta: la del cajero. Si no tiene y solo existe una sucursal activa, se usa esa.
+    const sucRes = await client.query(
+      `SELECT COALESCE(
+         (SELECT u.sucursal_id FROM usuarios u
+          JOIN sucursales s ON s.id = u.sucursal_id AND s.activa = true
+          WHERE u.id = $1),
+         (SELECT MIN(id) FROM sucursales WHERE activa = true
+          HAVING COUNT(*) = 1)
+       ) AS sucursal_id`,
+      [req.usuario?.id]
+    )
+    const sucursalId = sucRes.rows[0]?.sucursal_id || null
+
     // Folio: se bloquea la tabla de ventas solo para leer el último folio,
     // así dos ventas simultáneas no pueden quedar con el mismo número.
     await client.query('LOCK TABLE ventas IN SHARE ROW EXCLUSIVE MODE')
@@ -140,10 +153,10 @@ const crearVenta = async (req, res) => {
 
     // Crear venta
     const ventaRes = await client.query(
-      `INSERT INTO ventas (folio, tipo, total, neto, iva, recibido, vuelto, cliente_nombre, cliente_rut, cliente_giro, usuario_id, medio_pago)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+      `INSERT INTO ventas (folio, tipo, total, neto, iva, recibido, vuelto, cliente_nombre, cliente_rut, cliente_giro, usuario_id, medio_pago, sucursal_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
       [folio, tipo, total, neto, iva, recibidoNum, vuelto,
-       cliente?.nombre, cliente?.rut, cliente?.giro, req.usuario?.id, pago.medio_pago]
+       cliente?.nombre, cliente?.rut, cliente?.giro, req.usuario?.id, pago.medio_pago, sucursalId]
     )
     const venta = ventaRes.rows[0]
 
@@ -219,13 +232,14 @@ const getVentas = async (req, res) => {
 
     // Cada venta trae el detalle de cómo se pagó
     const query = `
-      SELECT v.*, u.nombre as cajero,
+      SELECT v.*, u.nombre as cajero, s.nombre as sucursal,
         COALESCE((
           SELECT json_agg(json_build_object('medio', vp.medio, 'monto', vp.monto) ORDER BY vp.id)
           FROM venta_pagos vp WHERE vp.venta_id = v.id
         ), '[]'::json) AS pagos
       FROM ventas v
       LEFT JOIN usuarios u ON v.usuario_id = u.id
+      LEFT JOIN sucursales s ON v.sucursal_id = s.id
       ${filtrarFecha ? `WHERE DATE(${local('v.created_at')}) = $1` : ''}
       ORDER BY v.created_at DESC
       LIMIT 200
