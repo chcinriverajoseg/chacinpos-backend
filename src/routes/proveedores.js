@@ -1,9 +1,9 @@
 const express = require('express')
 const router = express.Router()
 const pool = require('../config/db')
-const { verificarToken } = require('../middlewares/auth')
+const { verificarToken, verificarRol } = require('../middlewares/auth')
 
-router.get('/', verificarToken, async (req, res) => {
+router.get('/', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   try {
     const resultado = await pool.query('SELECT * FROM proveedores WHERE activo = true ORDER BY nombre')
     res.json({ proveedores: resultado.rows })
@@ -12,7 +12,7 @@ router.get('/', verificarToken, async (req, res) => {
   }
 })
 
-router.post('/', verificarToken, async (req, res) => {
+router.post('/', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   const { nombre, rut, email, telefono, direccion, contacto } = req.body
   try {
     const resultado = await pool.query(
@@ -25,7 +25,7 @@ router.post('/', verificarToken, async (req, res) => {
   }
 })
 
-router.put('/:id', verificarToken, async (req, res) => {
+router.put('/:id', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   const { id } = req.params
   const { nombre, rut, email, telefono, direccion, contacto } = req.body
   try {
@@ -39,7 +39,7 @@ router.put('/:id', verificarToken, async (req, res) => {
   }
 })
 
-router.delete('/:id', verificarToken, async (req, res) => {
+router.delete('/:id', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   const { id } = req.params
   try {
     await pool.query('UPDATE proveedores SET activo = false WHERE id = $1', [id])

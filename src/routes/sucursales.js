@@ -100,7 +100,7 @@ router.get('/sin-asignar', verificarToken, verificarRol('administrador'), async 
 })
 
 // Reporte por sucursal
-router.get('/:id/reporte', verificarToken, async (req, res) => {
+router.get('/:id/reporte', verificarToken, verificarRol('administrador'), async (req, res) => {
   const { id } = req.params
   try {
     const sucursal = await pool.query('SELECT * FROM sucursales WHERE id = $1', [id])

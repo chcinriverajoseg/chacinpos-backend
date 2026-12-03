@@ -5,7 +5,7 @@ const { verificarToken, verificarRol } = require('../middlewares/auth')
 const { local, AHORA } = require('../utils/fechas')
 
 // Obtener alertas
-router.get('/', verificarToken, async (req, res) => {
+router.get('/', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   try {
     const resultado = await pool.query(
       `SELECT a.*, u.nombre as usuario_nombre
@@ -20,7 +20,7 @@ router.get('/', verificarToken, async (req, res) => {
 })
 
 // Marcar alerta como leída
-router.put('/:id/leer', verificarToken, async (req, res) => {
+router.put('/:id/leer', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   try {
     await pool.query('UPDATE alertas SET leida = true WHERE id = $1', [req.params.id])
     res.json({ mensaje: 'Alerta marcada como leída' })
@@ -30,7 +30,7 @@ router.put('/:id/leer', verificarToken, async (req, res) => {
 })
 
 // Marcar todas como leídas
-router.put('/leer-todas', verificarToken, async (req, res) => {
+router.put('/leer-todas', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   try {
     await pool.query('UPDATE alertas SET leida = true')
     res.json({ mensaje: 'Todas las alertas marcadas como leídas' })

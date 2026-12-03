@@ -4,7 +4,7 @@ const pool = require('../config/db')
 const { verificarToken, verificarRol } = require('../middlewares/auth')
 
 // Listar compras
-router.get('/', verificarToken, async (req, res) => {
+router.get('/', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   try {
     const resultado = await pool.query(
       `SELECT c.*, p.nombre as proveedor
@@ -19,7 +19,7 @@ router.get('/', verificarToken, async (req, res) => {
 })
 
 // Obtener una compra con items
-router.get('/:id', verificarToken, async (req, res) => {
+router.get('/:id', verificarToken, verificarRol('administrador', 'bodega'), async (req, res) => {
   try {
     const { id } = req.params
     const compra = await pool.query('SELECT * FROM compras WHERE id = $1', [id])

@@ -11,7 +11,7 @@ const TIPOS_DTE = {
 }
 
 // Obtener siguiente folio disponible
-router.get('/folio/:tipo', verificarToken, async (req, res) => {
+router.get('/folio/:tipo', verificarToken, verificarRol('administrador'), async (req, res) => {
   const { tipo } = req.params
   try {
     const resultado = await pool.query(
@@ -32,7 +32,7 @@ router.get('/folio/:tipo', verificarToken, async (req, res) => {
 })
 
 // Emitir DTE
-router.post('/emitir', verificarToken, async (req, res) => {
+router.post('/emitir', verificarToken, verificarRol('administrador'), async (req, res) => {
   const { venta_id, tipo_dte, receptor } = req.body
   const client = await pool.connect()
 
@@ -135,7 +135,7 @@ router.post('/emitir', verificarToken, async (req, res) => {
 })
 
 // Listar documentos emitidos
-router.get('/', verificarToken, async (req, res) => {
+router.get('/', verificarToken, verificarRol('administrador'), async (req, res) => {
   try {
     const resultado = await pool.query(
       `SELECT d.*, v.folio as folio_venta
@@ -150,7 +150,7 @@ router.get('/', verificarToken, async (req, res) => {
 })
 
 // Obtener estado de folios
-router.get('/folios', verificarToken, async (req, res) => {
+router.get('/folios', verificarToken, verificarRol('administrador'), async (req, res) => {
   try {
     const resultado = await pool.query('SELECT * FROM dte_folios ORDER BY tipo_dte')
     res.json({ folios: resultado.rows })

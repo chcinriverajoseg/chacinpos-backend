@@ -1,7 +1,7 @@
 const express = require('express')
 const router = express.Router()
 const pool = require('../config/db')
-const { verificarToken } = require('../middlewares/auth')
+const { verificarToken, verificarRol } = require('../middlewares/auth')
 
 // Resumen de un turno calculado en el servidor.
 // Es el MISMO cálculo que se usa en pantalla y al cerrar, así los números siempre coinciden.
@@ -40,7 +40,7 @@ async function resumenTurno(turno) {
 }
 
 // Abrir turno
-router.post('/abrir', verificarToken, async (req, res) => {
+router.post('/abrir', verificarToken, verificarRol('administrador', 'cajero'), async (req, res) => {
   const { fondo_inicial, detalle_billetes } = req.body
   try {
     // Verificar si ya hay un turno abierto
@@ -65,7 +65,7 @@ router.post('/abrir', verificarToken, async (req, res) => {
 })
 
 // Cerrar turno con arqueo
-router.post('/cerrar', verificarToken, async (req, res) => {
+router.post('/cerrar', verificarToken, verificarRol('administrador', 'cajero'), async (req, res) => {
   const { turno_id, total_real, detalle_real, observaciones } = req.body
   try {
     // Obtener ventas del turno
@@ -110,7 +110,7 @@ router.post('/cerrar', verificarToken, async (req, res) => {
 })
 
 // Obtener turno activo
-router.get('/activo', verificarToken, async (req, res) => {
+router.get('/activo', verificarToken, verificarRol('administrador', 'cajero'), async (req, res) => {
   try {
     const resultado = await pool.query(
       `SELECT * FROM turnos WHERE estado = 'abierto' AND usuario_id = $1 ORDER BY fecha_apertura DESC LIMIT 1`,
@@ -126,7 +126,7 @@ router.get('/activo', verificarToken, async (req, res) => {
 })
 
 // Historial de turnos
-router.get('/', verificarToken, async (req, res) => {
+router.get('/', verificarToken, verificarRol('administrador'), async (req, res) => {
   try {
     const resultado = await pool.query(
       `SELECT t.*, u.nombre as cajero FROM turnos t
