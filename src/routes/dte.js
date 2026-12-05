@@ -3,12 +3,15 @@ const router = express.Router()
 const pool = require('../config/db')
 const { verificarToken, verificarRol } = require('../middlewares/auth')
 
-// Tipos DTE Chile
-const TIPOS_DTE = {
-  39: 'Boleta Electrónica',
-  33: 'Factura Electrónica',
-  61: 'Nota de Crédito Electrónica',
-}
+const dte = require('../services/dte')
+const { TIPOS_DTE } = dte
+const { rutValido } = require('../utils/rut')
+const { hoyChile } = require('../utils/fechas')
+
+// Qué proveedor está activo y si envía al SII (la pantalla DTE lo muestra)
+router.get('/estado', verificarToken, verificarRol('administrador'), (req, res) => {
+  res.json(dte.estado())
+})
 
 // Obtener siguiente folio disponible
 router.get('/folio/:tipo', verificarToken, verificarRol('administrador'), async (req, res) => {
@@ -33,13 +36,26 @@ router.get('/folio/:tipo', verificarToken, verificarRol('administrador'), async 
 
 // Emitir DTE
 router.post('/emitir', verificarToken, verificarRol('administrador'), async (req, res) => {
-  const { venta_id, tipo_dte, receptor } = req.body
-  const client = await pool.connect()
+  const { venta_id, receptor } = req.body
+  const tipo_dte = Number(req.body.tipo_dte)
 
+  if (!TIPOS_DTE[tipo_dte]) {
+    return res.status(400).json({ error: 'Tipo de documento no válido' })
+  }
+  // La factura exige los datos del comprador con un RUT válido
+  if (tipo_dte === 33) {
+    if (!receptor?.rut || !rutValido(receptor.rut)) {
+      return res.status(400).json({ error: 'La factura necesita un RUT de cliente válido' })
+    }
+    if (!receptor?.nombre || !receptor?.giro || !receptor?.direccion) {
+      return res.status(400).json({ error: 'La factura necesita razón social, giro y dirección del cliente' })
+    }
+  }
+
+  const client = await pool.connect()
   try {
     await client.query('BEGIN')
 
-    // Obtener venta
     const ventaRes = await client.query('SELECT * FROM ventas WHERE id = $1', [venta_id])
     if (ventaRes.rows.length === 0) {
       await client.query('ROLLBACK')
@@ -47,15 +63,29 @@ router.post('/emitir', verificarToken, verificarRol('administrador'), async (req
     }
     const venta = ventaRes.rows[0]
 
-    // Obtener items de la venta
-    const itemsRes = await client.query('SELECT * FROM venta_items WHERE venta_id = $1', [venta_id])
-    const items = itemsRes.rows
+    // Un documento por venta y tipo
+    const yaExiste = await client.query(
+      'SELECT id, folio FROM dte_documentos WHERE venta_id = $1 AND tipo_dte = $2', [venta_id, tipo_dte]
+    )
+    if (yaExiste.rows.length > 0) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ error: `Esta venta ya tiene ${TIPOS_DTE[tipo_dte]} N°${yaExiste.rows[0].folio}` })
+    }
 
-    // Obtener configuración del negocio
-    const configRes = await client.query('SELECT * FROM configuracion LIMIT 1')
-    const config = configRes.rows[0]
+    // Ítems con el tipo de producto (unidad, kilo, peso) para informar bien la cantidad
+    const itemsRes = await client.query(
+      `SELECT vi.*, p.tipo FROM venta_items vi
+       LEFT JOIN productos p ON p.id = vi.producto_id
+       WHERE vi.venta_id = $1 ORDER BY vi.id`, [venta_id]
+    )
 
-    // Obtener folio
+    const config = (await client.query('SELECT * FROM configuracion LIMIT 1')).rows[0]
+    if (!config?.rut || !rutValido(config.rut)) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ error: 'Configura un RUT válido del negocio antes de emitir' })
+    }
+
+    // Folio autorizado (CAF)
     const folioRes = await client.query(
       'SELECT * FROM dte_folios WHERE tipo_dte = $1 AND activo = true FOR UPDATE',
       [tipo_dte]
@@ -66,52 +96,44 @@ router.post('/emitir', verificarToken, verificarRol('administrador'), async (req
     }
     const folioData = folioRes.rows[0]
     const folio = folioData.folio_actual
-
     if (folio > folioData.folio_hasta) {
       await client.query('ROLLBACK')
       return res.status(400).json({ error: 'Folios agotados — solicita nuevos CAF al SII' })
     }
+    await client.query('UPDATE dte_folios SET folio_actual = folio_actual + 1 WHERE id = $1', [folioData.id])
 
-    // Incrementar folio
-    await client.query(
-      'UPDATE dte_folios SET folio_actual = folio_actual + 1 WHERE id = $1',
-      [folioData.id]
-    )
-
-    // Generar XML del DTE (estructura base SII Chile)
-    const fecha = new Date().toISOString().split('T')[0]
-    const xmlDocumento = generarXMLDTE({
-      tipo_dte,
+    // El adaptador arma el documento y lo entrega al proveedor activo
+    const resultado = await dte.emitir({
+      tipo: tipo_dte,
       folio,
-      fecha,
+      fecha: hoyChile(),
       emisor: {
-        rut: config?.rut || '12345678-9',
-        razon_social: config?.nombre_negocio || 'Mi Negocio',
-        giro: config?.giro || 'Comercio',
-        direccion: config?.direccion || 'Dirección 1234',
+        rut: config.rut,
+        razon_social: config.nombre_negocio,
+        giro: config.giro,
+        direccion: config.direccion,
+        comuna: config.comuna,
       },
-      receptor: {
-        rut: receptor?.rut || '66666666-6',
-        razon_social: receptor?.nombre || 'Consumidor Final',
-        direccion: receptor?.direccion || '',
-      },
-      items,
-      monto_neto: venta.neto,
-      monto_iva: venta.iva,
-      monto_total: venta.total,
+      receptor: tipo_dte === 33 ? {
+        rut: receptor.rut, razon_social: receptor.nombre, giro: receptor.giro,
+        direccion: receptor.direccion, comuna: receptor.comuna,
+      } : {},
+      items: itemsRes.rows,
+      totales: { neto: venta.neto, iva: venta.iva, total: venta.total },
     })
 
-    // Guardar DTE
     const dteRes = await client.query(
       `INSERT INTO dte_documentos
-        (venta_id, tipo_dte, folio, rut_emisor, rut_receptor, monto_neto, monto_iva, monto_total, xml_documento, estado)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'generado') RETURNING *`,
+        (venta_id, tipo_dte, folio, rut_emisor, rut_receptor, monto_neto, monto_iva, monto_total,
+         xml_documento, estado, proveedor, track_id, mensaje)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
       [
         venta_id, tipo_dte, folio,
-        config?.rut || '12345678-9',
-        receptor?.rut || '66666666-6',
+        resultado.documento.Encabezado.Emisor.RUTEmisor,
+        resultado.documento.Encabezado.Receptor.RUTRecep,
         venta.neto, venta.iva, venta.total,
-        xmlDocumento
+        resultado.xml || null, resultado.estado, resultado.proveedor,
+        resultado.track_id || null, resultado.mensaje || null,
       ]
     )
 
@@ -121,8 +143,8 @@ router.post('/emitir', verificarToken, verificarRol('administrador'), async (req
       dte: dteRes.rows[0],
       folio,
       tipo: TIPOS_DTE[tipo_dte],
-      mensaje: `${TIPOS_DTE[tipo_dte]} N°${folio} generada correctamente`,
-      nota: 'Para enviar al SII necesitas el certificado digital y los archivos CAF',
+      mensaje: `${TIPOS_DTE[tipo_dte]} N°${folio}: ${resultado.mensaje || resultado.estado}`,
+      envia_al_sii: resultado.proveedor !== 'local',
     })
 
   } catch (err) {
@@ -158,54 +180,5 @@ router.get('/folios', verificarToken, verificarRol('administrador'), async (req,
     res.status(500).json({ error: 'Error interno del servidor' })
   }
 })
-
-// Función para generar XML DTE estructura SII Chile
-// Escapa caracteres especiales para que un nombre como "Pan & Queso" no rompa el XML
-const xml = (v) => String(v ?? '')
-  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;').replace(/'/g, '&apos;')
-
-function generarXMLDTE({ tipo_dte, folio, fecha, emisor, receptor, items, monto_neto, monto_iva, monto_total }) {
-  const detalles = items.map((item, i) => `
-    <Detalle>
-      <NroLinDet>${i + 1}</NroLinDet>
-      <NmbItem>${xml(item.nombre)}</NmbItem>
-      <QtyItem>${item.cantidad}</QtyItem>
-      <PrcItem>${item.precio}</PrcItem>
-      <MontoItem>${item.total}</MontoItem>
-    </Detalle>`).join('')
-
-  return `<?xml version="1.0" encoding="ISO-8859-1"?>
-<DTE version="1.0">
-  <Documento ID="DTE-${tipo_dte}-${folio}">
-    <Encabezado>
-      <IdDoc>
-        <TipoDTE>${tipo_dte}</TipoDTE>
-        <Folio>${folio}</Folio>
-        <FchEmis>${fecha}</FchEmis>
-        <IndServicio>3</IndServicio>
-      </IdDoc>
-      <Emisor>
-        <RUTEmisor>${xml(emisor.rut)}</RUTEmisor>
-        <RznSoc>${xml(emisor.razon_social)}</RznSoc>
-        <GiroEmis>${xml(emisor.giro)}</GiroEmis>
-        <DirOrigen>${xml(emisor.direccion)}</DirOrigen>
-      </Emisor>
-      <Receptor>
-        <RUTRecep>${xml(receptor.rut)}</RUTRecep>
-        <RznSocRecep>${xml(receptor.razon_social)}</RznSocRecep>
-        <DirRecep>${xml(receptor.direccion)}</DirRecep>
-      </Receptor>
-      <Totales>
-        <MntNeto>${Math.round(monto_neto)}</MntNeto>
-        <TasaIVA>19</TasaIVA>
-        <IVA>${Math.round(monto_iva)}</IVA>
-        <MntTotal>${Math.round(monto_total)}</MntTotal>
-      </Totales>
-    </Encabezado>
-    ${detalles}
-  </Documento>
-</DTE>`
-}
 
 module.exports = router

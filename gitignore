@@ -1,0 +1,15 @@
+# Claves y configuración local
+.env
+.env.*
+
+# Dependencias
+node_modules/
+
+# Logs
+logs
+*.log
+npm-debug.log*
+
+# Sistema
+.DS_Store
+Thumbs.db
