@@ -232,7 +232,7 @@ const getVentas = async (req, res) => {
 
     // Cada venta trae el detalle de cómo se pagó
     const query = `
-      SELECT v.*, u.nombre as cajero, s.nombre as sucursal,
+      SELECT v.*, u.nombre as cajero, s.nombre as sucursal, ua.nombre as anulada_por_nombre,
         COALESCE((
           SELECT json_agg(json_build_object('medio', vp.medio, 'monto', vp.monto) ORDER BY vp.id)
           FROM venta_pagos vp WHERE vp.venta_id = v.id
@@ -240,6 +240,7 @@ const getVentas = async (req, res) => {
       FROM ventas v
       LEFT JOIN usuarios u ON v.usuario_id = u.id
       LEFT JOIN sucursales s ON v.sucursal_id = s.id
+      LEFT JOIN usuarios ua ON v.anulada_por = ua.id
       ${filtrarFecha ? `WHERE DATE(${local('v.created_at')}) = $1` : ''}
       ORDER BY v.created_at DESC
       LIMIT 200
@@ -270,12 +271,12 @@ const getReporte = async (req, res) => {
     const hoy = hoyChile()
     const totalDia = await pool.query(
       `SELECT COUNT(*) as transacciones, SUM(total) as total, SUM(neto) as neto, SUM(iva) as iva
-       FROM ventas WHERE DATE(${local('created_at')}) = $1`, [hoy]
+       FROM ventas WHERE NOT anulada AND DATE(${local('created_at')}) = $1`, [hoy]
     )
     const topProductos = await pool.query(
       `SELECT vi.nombre, SUM(vi.cantidad) as vendido, SUM(vi.total) as total, MAX(p.tipo) as tipo
        FROM venta_items vi
-       JOIN ventas v ON vi.venta_id = v.id
+       JOIN ventas v ON vi.venta_id = v.id AND NOT v.anulada
        LEFT JOIN productos p ON vi.producto_id = p.id
        WHERE DATE(${local('v.created_at')}) = $1
        GROUP BY vi.nombre ORDER BY vendido DESC LIMIT 5`, [hoy]
@@ -284,11 +285,11 @@ const getReporte = async (req, res) => {
     const porMedio = await pool.query(
       `SELECT medio, COALESCE(SUM(monto), 0) AS total FROM (
          SELECT vp.medio, vp.monto
-         FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id
+         FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id AND NOT v.anulada
          WHERE DATE(${local('v.created_at')}) = $1
          UNION ALL
          SELECT 'efectivo', v.total FROM ventas v
-         WHERE DATE(${local('v.created_at')}) = $1
+         WHERE NOT v.anulada AND DATE(${local('v.created_at')}) = $1
            AND NOT EXISTS (SELECT 1 FROM venta_pagos vp WHERE vp.venta_id = v.id)
        ) x GROUP BY medio`, [hoy]
     )
@@ -314,20 +315,20 @@ const getDashboard = async (req, res) => {
        COALESCE(SUM(total), 0) as total,
        COALESCE(SUM(neto), 0) as neto,
        COALESCE(SUM(iva), 0) as iva
-       FROM ventas WHERE DATE(${local('created_at')}) = $1`, [hoy]
+       FROM ventas WHERE NOT anulada AND DATE(${local('created_at')}) = $1`, [hoy]
     )
 
     // Ventas semana actual
     const ventasSemana = await pool.query(
       `SELECT COALESCE(SUM(total), 0) as total, COUNT(*) as transacciones
-       FROM ventas WHERE ${local('created_at')} >= DATE_TRUNC('week', ${AHORA})`
+       FROM ventas WHERE NOT anulada AND ${local('created_at')} >= DATE_TRUNC('week', ${AHORA})`
     )
 
     // Ventas semana anterior
     const ventasSemanaAnterior = await pool.query(
       `SELECT COALESCE(SUM(total), 0) as total
        FROM ventas
-       WHERE ${local('created_at')} >= DATE_TRUNC('week', ${AHORA}) - INTERVAL '7 days'
+       WHERE NOT anulada AND ${local('created_at')} >= DATE_TRUNC('week', ${AHORA}) - INTERVAL '7 days'
        AND ${local('created_at')} < DATE_TRUNC('week', ${AHORA})`
     )
 
@@ -337,7 +338,7 @@ const getDashboard = async (req, res) => {
        COUNT(*) as transacciones,
        COALESCE(SUM(total), 0) as total
        FROM ventas
-       WHERE ${local('created_at')} >= ${AHORA} - INTERVAL '7 days'
+       WHERE NOT anulada AND ${local('created_at')} >= ${AHORA} - INTERVAL '7 days'
        GROUP BY DATE(${local('created_at')})
        ORDER BY fecha ASC`
     )
@@ -348,7 +349,7 @@ const getDashboard = async (req, res) => {
        COALESCE(SUM(total), 0) as total,
        COUNT(*) as transacciones
        FROM ventas
-       WHERE ${local('created_at')} >= ${AHORA} - INTERVAL '6 months'
+       WHERE NOT anulada AND ${local('created_at')} >= ${AHORA} - INTERVAL '6 months'
        GROUP BY DATE_TRUNC('month', ${local('created_at')})
        ORDER BY DATE_TRUNC('month', ${local('created_at')}) ASC`
     )
@@ -360,7 +361,7 @@ const getDashboard = async (req, res) => {
        SUM(vi.cantidad) as cantidad
        FROM venta_items vi
        JOIN productos p ON vi.producto_id = p.id
-       JOIN ventas v ON vi.venta_id = v.id
+       JOIN ventas v ON vi.venta_id = v.id AND NOT v.anulada
        WHERE DATE_TRUNC('month', ${local('v.created_at')}) = DATE_TRUNC('month', ${AHORA})
        GROUP BY p.categoria
        ORDER BY total DESC LIMIT 6`
@@ -372,14 +373,14 @@ const getDashboard = async (req, res) => {
        COALESCE(SUM(neto), 0) as neto,
        COUNT(*) as transacciones
        FROM ventas
-       WHERE DATE_TRUNC('month', ${local('created_at')}) = DATE_TRUNC('month', ${AHORA})`
+       WHERE NOT anulada AND DATE_TRUNC('month', ${local('created_at')}) = DATE_TRUNC('month', ${AHORA})`
     )
 
     // Top 5 productos del mes
     const topProductos = await pool.query(
       `SELECT vi.nombre, SUM(vi.cantidad) as vendido, SUM(vi.total) as total
        FROM venta_items vi
-       JOIN ventas v ON vi.venta_id = v.id
+       JOIN ventas v ON vi.venta_id = v.id AND NOT v.anulada
        WHERE DATE_TRUNC('month', ${local('v.created_at')}) = DATE_TRUNC('month', ${AHORA})
        GROUP BY vi.nombre ORDER BY vendido DESC LIMIT 5`
     )
@@ -406,7 +407,7 @@ const getDashboard = async (req, res) => {
       `SELECT COALESCE(SUM(vi.total - (CASE WHEN p.tipo = 'peso' THEN vi.cantidad / 100.0 ELSE vi.cantidad END) * p.costo), 0) as utilidad
        FROM venta_items vi
        JOIN productos p ON vi.producto_id = p.id
-       JOIN ventas v ON vi.venta_id = v.id
+       JOIN ventas v ON vi.venta_id = v.id AND NOT v.anulada
        WHERE DATE(${local('v.created_at')}) = $1`, [hoy]
     )
 
@@ -431,4 +432,103 @@ const getDashboard = async (req, res) => {
   }
 }
 
-module.exports = { crearVenta, getVentas, getVenta, getReporte, getDashboard }
+// ─── Anular una venta completa ──────────────────────────────────────────────
+// Devuelve el stock, deja la venta marcada como anulada (no se borra, queda en el historial)
+// y deja de contarse en caja, reportes y dashboard.
+const anularVenta = async (req, res) => {
+  const { id } = req.params
+  const motivo = String(req.body?.motivo || '').trim()
+  if (motivo.length < 3) {
+    return res.status(400).json({ error: 'Escribe el motivo de la anulación' })
+  }
+
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+
+    const ventaRes = await client.query('SELECT * FROM ventas WHERE id = $1 FOR UPDATE', [id])
+    if (ventaRes.rows.length === 0) {
+      await client.query('ROLLBACK')
+      return res.status(404).json({ error: 'Venta no encontrada' })
+    }
+    const venta = ventaRes.rows[0]
+    if (venta.anulada) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({ error: `El folio #${venta.folio} ya estaba anulado` })
+    }
+
+    // Si la venta pertenece a un turno que ya se cerró, anularla descuadraría ese arqueo
+    const turnoCerrado = await client.query(
+      `SELECT id FROM turnos
+       WHERE usuario_id = $1 AND estado = 'cerrado'
+         AND fecha_apertura <= $2 AND fecha_cierre >= $2
+       LIMIT 1`,
+      [venta.usuario_id, venta.created_at]
+    )
+    if (turnoCerrado.rows.length > 0) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({
+        error: 'El turno de esta venta ya se cerró. Solo se pueden anular ventas de turnos abiertos.',
+      })
+    }
+
+    // Si ya se envió un documento al SII, se necesita nota de crédito (no basta con anular)
+    const dteEnviado = await client.query(
+      `SELECT folio FROM dte_documentos
+       WHERE venta_id = $1 AND COALESCE(estado, '') <> 'generado'
+       LIMIT 1`,
+      [id]
+    )
+    if (dteEnviado.rows.length > 0) {
+      await client.query('ROLLBACK')
+      return res.status(400).json({
+        error: 'Esta venta tiene un documento enviado al SII. Debe anularse con nota de crédito.',
+      })
+    }
+
+    // Devolver el stock (kilo y peso se guardan en kilos)
+    const items = await client.query(
+      `SELECT vi.producto_id, vi.cantidad, p.tipo
+       FROM venta_items vi
+       JOIN productos p ON p.id = vi.producto_id
+       WHERE vi.venta_id = $1`,
+      [id]
+    )
+    const ids = [...new Set(items.rows.map(i => i.producto_id))]
+    if (ids.length > 0) {
+      await client.query('SELECT id FROM productos WHERE id = ANY($1) FOR UPDATE', [ids])
+    }
+    for (const it of items.rows) {
+      await client.query(
+        'UPDATE productos SET stock = stock + $1 WHERE id = $2',
+        [cantidadStock(it.tipo, Number(it.cantidad)), it.producto_id]
+      )
+    }
+
+    const actualizada = await client.query(
+      `UPDATE ventas SET anulada = true, anulada_at = NOW(), anulada_por = $1, motivo_anulacion = $2
+       WHERE id = $3 RETURNING *`,
+      [req.usuario?.id, motivo, id]
+    )
+
+    await client.query(
+      `INSERT INTO auditoria_log (accion, tabla, registro_id, datos_nuevos, usuario_id)
+       VALUES ('ANULAR_VENTA', 'ventas', $1, $2, $3)`,
+      [id, JSON.stringify({ folio: venta.folio, total: venta.total, motivo }), req.usuario?.id]
+    )
+
+    await client.query('COMMIT')
+    res.json({
+      venta: actualizada.rows[0],
+      mensaje: `Folio #${venta.folio} anulado. Se devolvió el stock y se descontó de la caja.`,
+    })
+  } catch (err) {
+    await client.query('ROLLBACK')
+    console.error('Error al anular venta:', err.message)
+    res.status(500).json({ error: 'Error al anular la venta' })
+  } finally {
+    client.release()
+  }
+}
+
+module.exports = { crearVenta, getVentas, getVenta, getReporte, getDashboard, anularVenta }

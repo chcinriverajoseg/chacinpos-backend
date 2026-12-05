@@ -11,8 +11,8 @@ router.get('/', verificarToken, async (req, res) => {
       // Subconsultas separadas: con dos JOIN el total vendido se multiplicaba por la cantidad de usuarios
       `SELECT s.*,
        (SELECT COUNT(*) FROM usuarios u WHERE u.sucursal_id = s.id AND u.activo = true)::int AS total_usuarios,
-       (SELECT COUNT(*) FROM ventas v WHERE v.sucursal_id = s.id)::int AS total_ventas,
-       (SELECT COALESCE(SUM(v.total), 0) FROM ventas v WHERE v.sucursal_id = s.id) AS total_vendido
+       (SELECT COUNT(*) FROM ventas v WHERE v.sucursal_id = s.id AND NOT v.anulada)::int AS total_ventas,
+       (SELECT COALESCE(SUM(v.total), 0) FROM ventas v WHERE v.sucursal_id = s.id AND NOT v.anulada) AS total_vendido
        FROM sucursales s
        WHERE s.activa = true
        ORDER BY s.created_at ASC`
@@ -106,7 +106,7 @@ router.get('/:id/reporte', verificarToken, verificarRol('administrador'), async 
     const sucursal = await pool.query('SELECT * FROM sucursales WHERE id = $1', [id])
     const ventas   = await pool.query(
       `SELECT DATE(${local('created_at')}) as fecha, COUNT(*) as transacciones, SUM(total) as total
-       FROM ventas WHERE sucursal_id = $1
+       FROM ventas WHERE sucursal_id = $1 AND NOT anulada
        GROUP BY DATE(${local('created_at')}) ORDER BY fecha DESC LIMIT 30`, [id]
     )
     const usuarios = await pool.query(

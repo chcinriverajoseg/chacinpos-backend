@@ -10,17 +10,17 @@ async function resumenTurno(turno) {
   const params = [turno.fecha_apertura, turno.usuario_id]
   const ventasRes = await pool.query(
     `SELECT COUNT(*)::int AS transacciones, COALESCE(SUM(total), 0) AS total
-     FROM ventas WHERE created_at >= $1 AND usuario_id = $2`,
+     FROM ventas WHERE NOT anulada AND created_at >= $1 AND usuario_id = $2`,
     params
   )
   const mediosRes = await pool.query(
     `SELECT medio, COALESCE(SUM(monto), 0) AS total FROM (
        SELECT vp.medio, vp.monto
-       FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id
+       FROM venta_pagos vp JOIN ventas v ON vp.venta_id = v.id AND NOT v.anulada
        WHERE v.created_at >= $1 AND v.usuario_id = $2
        UNION ALL
        SELECT 'efectivo', v.total FROM ventas v
-       WHERE v.created_at >= $1 AND v.usuario_id = $2
+       WHERE NOT v.anulada AND v.created_at >= $1 AND v.usuario_id = $2
          AND NOT EXISTS (SELECT 1 FROM venta_pagos vp WHERE vp.venta_id = v.id)
      ) x GROUP BY medio`,
     params

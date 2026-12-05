@@ -1,0 +1,5 @@
+-- Anulación de ventas (ChacinPOS, 5-dic-2026)
+ALTER TABLE ventas ADD COLUMN IF NOT EXISTS anulada BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE ventas ADD COLUMN IF NOT EXISTS anulada_at TIMESTAMPTZ;
+ALTER TABLE ventas ADD COLUMN IF NOT EXISTS anulada_por INTEGER REFERENCES usuarios(id);
+ALTER TABLE ventas ADD COLUMN IF NOT EXISTS motivo_anulacion TEXT;
